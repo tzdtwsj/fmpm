@@ -25,11 +25,27 @@ type DownloadConf struct {
 }
 
 type RepoConfig struct {
-	Name     string
-	Priority int
-	Enabled  bool
-	Arches   []string
-	Mirrors  []string
+	Name        string   `toml:"name"`
+	Format      string   `toml:"format"` // "v1" or "v2"
+	Channel     string   `toml:"channel"`
+	Priority    int      `toml:"priority"`
+	Enabled     bool     `toml:"enabled"`
+	Arches      []string `toml:"arches"`
+	GPGKey      string   `toml:"gpg_key"`
+	MirrorGroup string   `toml:"mirror_group"`
+	Mirrors     []string `toml:"mirrors"`
+}
+
+type MirrorEntry struct {
+	Name    string `toml:"name"`
+	Region  string `toml:"region"`
+	URL     string `toml:"url"`
+	Enabled bool   `toml:"enabled"`
+}
+
+type MirrorGroup struct {
+	Name    string        `toml:"name"`
+	Mirrors []MirrorEntry `toml:"mirrors"`
 }
 
 func Default(rootDir string) *Config {
@@ -119,6 +135,21 @@ func (c *Config) KeyringsDir() string {
 	return filepath.Join(c.RootDir, "etc", "fmpm", "keyrings")
 }
 
+// ReposDir is the v2-style repository config directory (/etc/fmpm/repos.d).
+func (c *Config) ReposDir() string {
+	return filepath.Join(c.RootDir, "etc", "fmpm", "repos.d")
+}
+
+// MirrorsDir is the v2-style mirror group directory (/etc/fmpm/mirrors).
+func (c *Config) MirrorsDir() string {
+	return filepath.Join(c.RootDir, "etc", "fmpm", "mirrors")
+}
+
+// KeysDir is the v2-style OpenPGP public key directory (/etc/fmpm/keys).
+func (c *Config) KeysDir() string {
+	return filepath.Join(c.RootDir, "etc", "fmpm", "keys")
+}
+
 // IsCustomRoot reports whether fmpm is targeting a chroot / empty-root directory instead of live "/".
 func (c *Config) IsCustomRoot() bool {
 	cleaned := filepath.Clean(c.RootDir)
@@ -129,44 +160,52 @@ func (c *Config) IsCustomRoot() bool {
 // "<base-url> <source-name>"; the index lives at
 // <base-url>/packages/<source-name>/<arch>/Packages.xz.
 func (c *Config) LoadRepos() ([]RepoConfig, error) {
-	f, err := os.Open(c.SourcesListPath())
-	if err != nil {
-		if os.IsNotExist(err) {
-			return nil, nil
-		}
-		return nil, err
-	}
-	defer f.Close()
-
 	var repos []RepoConfig
 	seen := make(map[string]bool)
-	scanner := bufio.NewScanner(f)
-	lineNo := 0
-	for scanner.Scan() {
-		lineNo++
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+	f, err := os.Open(c.SourcesListPath())
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return nil, err
 		}
-		fields := strings.Fields(line)
-		if len(fields) < 2 || seen[fields[1]] {
-			continue
+	} else {
+		defer f.Close()
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			fields := strings.Fields(line)
+			if len(fields) < 2 || seen[fields[1]] {
+				continue
+			}
+			seen[fields[1]] = true
+			priority := 50 - len(repos)
+			if priority < 1 {
+				priority = 1
+			}
+			repos = append(repos, RepoConfig{
+				Name:     fields[1],
+				Format:   "v1",
+				Priority: priority,
+				Enabled:  true,
+				Arches:   c.v1Arches(),
+				Mirrors:  []string{fields[0]},
+			})
 		}
-		seen[fields[1]] = true
-		priority := 50 - len(repos)
-		if priority < 1 {
-			priority = 1
+		if err := scanner.Err(); err != nil {
+			return nil, err
 		}
-		repos = append(repos, RepoConfig{
-			Name:     fields[1],
-			Priority: priority,
-			Enabled:  true,
-			Arches:   c.v1Arches(),
-			Mirrors:  []string{fields[0]},
-		})
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
+	// Also load v2 repository definitions from /etc/fmpm/repos.d/*.toml
+	if v2Repos, err := c.loadV2Repos(); err == nil {
+		for _, rc := range v2Repos {
+			if seen[rc.Name] {
+				continue
+			}
+			seen[rc.Name] = true
+			repos = append(repos, rc)
+		}
 	}
 	sort.SliceStable(repos, func(i, j int) bool {
 		if repos[i].Priority != repos[j].Priority {
@@ -189,4 +228,68 @@ func (c *Config) v1Arches() []string {
 		}
 	}
 	return []string{"x86_64"}
+}
+
+func (c *Config) loadV2Repos() ([]RepoConfig, error) {
+	entries, err := os.ReadDir(c.ReposDir())
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var repos []RepoConfig
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(e.Name(), ".toml") {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(c.ReposDir(), e.Name()))
+		if err != nil {
+			return nil, err
+		}
+		rc := RepoConfig{
+			Format:   "v2",
+			Priority: 50,
+			Enabled:  true,
+		}
+		if _, err := toml.Decode(string(raw), &rc); err != nil {
+			return nil, fmt.Errorf("parse repo %s: %w", e.Name(), err)
+		}
+		if rc.Format == "" {
+			rc.Format = "v2"
+		}
+		if rc.MirrorGroup != "" && len(rc.Mirrors) == 0 {
+			if mg, err := c.LoadMirrorGroup(rc.MirrorGroup); err == nil {
+				for _, m := range mg.Mirrors {
+					if m.Enabled && m.URL != "" {
+						rc.Mirrors = append(rc.Mirrors, m.URL)
+					}
+				}
+			}
+		}
+		if len(rc.Arches) == 0 {
+			rc.Arches = c.v1Arches()
+		}
+		if rc.Name == "" {
+			rc.Name = strings.TrimSuffix(e.Name(), ".toml")
+		}
+		repos = append(repos, rc)
+	}
+	return repos, nil
+}
+
+func (c *Config) LoadMirrorGroup(name string) (*MirrorGroup, error) {
+	path := filepath.Join(c.MirrorsDir(), name+".toml")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var mg MirrorGroup
+	if _, err := toml.Decode(string(raw), &mg); err != nil {
+		return nil, err
+	}
+	if mg.Name == "" {
+		mg.Name = name
+	}
+	return &mg, nil
 }

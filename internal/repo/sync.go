@@ -40,12 +40,15 @@ type RepoMetadata struct {
 	SHA256s map[string]string   `json:"sha256s"`
 }
 
-// SyncRepo syncs a single v1 repository across its configured architectures.
+// SyncRepo syncs a single repository (auto-dispatching v1 vs v2).
 func SyncRepo(cfg *config.Config, rc config.RepoConfig) error {
 	if !rc.Enabled || len(rc.Mirrors) == 0 {
 		return nil
 	}
 	client := &http.Client{Timeout: time.Duration(cfg.Download.TimeoutSec) * time.Second}
+	if rc.Format == "v2" || rc.Channel != "" {
+		return syncRepoV2(cfg, client, rc)
+	}
 	meta, metaMirror, err := fetchRepoMetadata(cfg, client, rc)
 	if err != nil {
 		return fmt.Errorf("sync %s: %w", rc.Name, err)
@@ -273,9 +276,17 @@ func parseV1PackagesIndex(data []byte) ([]PackageIndexEntry, error) {
 	return out, nil
 }
 
-// PackageURL returns the v1 download URL of a package.
+// PackageURL returns the download URL of a package for either v1 or v2 repositories.
 func PackageURL(rc config.RepoConfig, mirror, arch, filename string) string {
-	return fmt.Sprintf("%s/packages/%s/%s/%s", strings.TrimRight(mirror, "/"), rc.Name, arch, filename)
+	base := strings.TrimRight(mirror, "/")
+	if rc.Format == "v2" || rc.Channel != "" {
+		channel := rc.Channel
+		if channel == "" {
+			channel = "stable"
+		}
+		return fmt.Sprintf("%s/%s/%s/%s/%s", base, channel, rc.Name, arch, strings.TrimLeft(filename, "/"))
+	}
+	return fmt.Sprintf("%s/packages/%s/%s/%s", base, rc.Name, arch, filename)
 }
 
 func httpGetBytesWithProgress(client *http.Client, url, title string) ([]byte, error) {
@@ -336,4 +347,151 @@ func verifyOpenPGP(payload, sigBytes []byte, pubKeyPath string) error {
 	}
 	_, err = openpgp.CheckDetachedSignature(keyring, bytes.NewReader(payload), bytes.NewReader(sigBytes), nil)
 	return err
+}
+
+// V2ReleaseFileRef describes a content-addressed index file referenced by Release.json.
+type V2ReleaseFileRef struct {
+	Path   string `json:"path"`
+	SHA256 string `json:"sha256"`
+	Size   int64  `json:"size"`
+}
+
+// V2Release is the signed entry manifest at {mirror}/{channel}/{repo}/{arch}/Release.json.
+type V2Release struct {
+	FormatVersion int                         `json:"format_version"`
+	Channel       string                      `json:"channel"`
+	Repo          string                      `json:"repo"`
+	Arch          string                      `json:"arch"`
+	Serial        int64                       `json:"serial"`
+	GeneratedAt   int64                       `json:"generated_at"`
+	ExpiresAt     int64                       `json:"expires_at"`
+	Files         map[string]V2ReleaseFileRef `json:"files"`
+}
+
+// V2PackageIndexEntry is one package entry inside by-hash/packages.<sha16>.json.zst.
+type V2PackageIndexEntry struct {
+	flp.V2Meta
+	Filename string `json:"filename"`
+	SHA256   string `json:"sha256"`
+	FileSize int64  `json:"file_size"`
+}
+
+// V2PackagesIndex is the v2 static repository package index payload.
+type V2PackagesIndex struct {
+	FormatVersion int                   `json:"format_version"`
+	Packages      []V2PackageIndexEntry `json:"packages"`
+}
+
+func syncRepoV2(cfg *config.Config, client *http.Client, rc config.RepoConfig) error {
+	channel := rc.Channel
+	if channel == "" {
+		channel = "stable"
+	}
+	for _, arch := range rc.Arches {
+		if err := syncRepoArchV2(cfg, client, rc, channel, arch); err != nil {
+			return fmt.Errorf("sync v2 %s/%s: %w", rc.Name, arch, err)
+		}
+	}
+	return nil
+}
+
+func syncRepoArchV2(cfg *config.Config, client *http.Client, rc config.RepoConfig, channel, arch string) error {
+	var lastErr error
+	for _, mirror := range rc.Mirrors {
+		baseURL := fmt.Sprintf("%s/%s/%s/%s", strings.TrimRight(mirror, "/"), channel, rc.Name, arch)
+		relRaw, err := httpGetBytesWithProgress(client, baseURL+"/Release.json", fmt.Sprintf("下载 %s/%s Release.json", rc.Name, arch))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		sigRaw, err := httpGetBytes(client, baseURL+"/Release.json.sig")
+		if err != nil {
+			lastErr = fmt.Errorf("fetch Release.json.sig: %w", err)
+			continue
+		}
+		if err := verifyV2Signature(relRaw, sigRaw, cfg, rc); err != nil {
+			lastErr = err
+			continue
+		}
+		var rel V2Release
+		if err := json.Unmarshal(relRaw, &rel); err != nil {
+			lastErr = fmt.Errorf("parse Release.json: %w", err)
+			continue
+		}
+		if rel.ExpiresAt > 0 && time.Now().Unix() > rel.ExpiresAt {
+			lastErr = fmt.Errorf("Release.json expired at %d", rel.ExpiresAt)
+			continue
+		}
+		pkgRef, ok := rel.Files["packages"]
+		if !ok {
+			lastErr = fmt.Errorf("Release.json missing files.packages entry")
+			continue
+		}
+		idxRaw, err := httpGetBytesWithProgress(client, baseURL+"/"+strings.TrimLeft(pkgRef.Path, "/"), fmt.Sprintf("下载 %s/%s packages 索引", rc.Name, arch))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if got := sha256Hex(idxRaw); !strings.EqualFold(got, pkgRef.SHA256) {
+			lastErr = fmt.Errorf("sha256 mismatch for %s: got %s, want %s", pkgRef.Path, got, pkgRef.SHA256)
+			continue
+		}
+		pkgs, err := parseV2PackagesIndexBytes(idxRaw)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		return SaveRepoIndex(cfg, rc, arch, mirror, pkgs)
+	}
+	return fmt.Errorf("all mirrors failed: %w", lastErr)
+}
+
+func parseV2PackagesIndexBytes(raw []byte) ([]PackageIndexEntry, error) {
+	dec, err := flp.OpenDecompressor(bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	plain, err := io.ReadAll(dec)
+	dec.Close()
+	if err != nil {
+		return nil, err
+	}
+	var idx V2PackagesIndex
+	if err := json.Unmarshal(plain, &idx); err != nil {
+		return nil, fmt.Errorf("parse v2 packages index: %w", err)
+	}
+	out := make([]PackageIndexEntry, 0, len(idx.Packages))
+	for _, e := range idx.Packages {
+		if e.Name == "" || e.Version == "" || e.Arch == "" {
+			return nil, fmt.Errorf("v2 index entry is missing name/version/arch")
+		}
+		out = append(out, PackageIndexEntry{
+			Meta:     e.V2Meta.ToMeta(),
+			Filename: e.Filename,
+			SHA256:   strings.ToLower(strings.TrimSpace(e.SHA256)),
+			FileSize: e.FileSize,
+		})
+	}
+	return out, nil
+}
+
+func verifyV2Signature(payload, sig []byte, cfg *config.Config, rc config.RepoConfig) error {
+	if rc.GPGKey != "" {
+		return verifyOpenPGP(payload, sig, rc.GPGKey)
+	}
+	for _, dir := range []string{cfg.KeysDir(), cfg.KeyringsDir()} {
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, entry := range entries {
+			if entry.IsDir() {
+				continue
+			}
+			if err := verifyOpenPGP(payload, sig, filepath.Join(dir, entry.Name())); err == nil {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("v2 Release.json signature did not match any configured OpenPGP key")
 }

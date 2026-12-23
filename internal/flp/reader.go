@@ -34,6 +34,11 @@ const (
 	// V1TriggerHookName is the fixed trigger script stored next to package.json.
 	// It receives the fired trigger names as arguments.
 	V1TriggerHookName = "trigger"
+
+	// V2 metadata and manifest entries placed strictly at the head of a v2 .flp archive.
+	V2MetaEntryPath       = ".FLP/meta.json"
+	V2FilesEntryPath      = ".FLP/files.tsv"
+	V2PostCommitEntryPath = ".FLP/post_commit"
 )
 
 // V1DataTarSuffixes is the v1 payload compression priority order. The first
@@ -60,20 +65,112 @@ var (
 	magicBzip = []byte{'B', 'Z', 'h'}
 )
 
+type OptDepend struct {
+	Pkg    string `json:"pkg"`
+	Reason string `json:"reason"`
+}
+
 type Meta struct {
-	MetaVersion int      `json:"meta_version"`
-	Name        string   `json:"name"`
-	Version     string   `json:"version"`
-	Arch        string   `json:"arch"`
-	Description string   `json:"description,omitempty"`
-	Homepage    string   `json:"homepage,omitempty"`
-	License     string   `json:"license,omitempty"`
-	Builder     string   `json:"builder,omitempty"`
-	Depends     []string `json:"depends"`
-	Conflicts   []string `json:"conflicts"`
-	Backup      []string `json:"backup"`
-	Triggers    []string `json:"triggers"`
-	InstallSize int64    `json:"install_size"`
+	MetaVersion int         `json:"meta_version"`
+	Name        string      `json:"name"`
+	Version     string      `json:"version"`
+	Release     int         `json:"release,omitempty"`
+	Arch        string      `json:"arch"`
+	Description string      `json:"description,omitempty"`
+	Homepage    string      `json:"homepage,omitempty"`
+	License     string      `json:"license,omitempty"`
+	Licenses    []string    `json:"licenses,omitempty"`
+	Tags        []string    `json:"tags,omitempty"`
+	Builder     string      `json:"builder,omitempty"`
+	BuildTime   int64       `json:"build_time,omitempty"`
+	Essential   bool        `json:"essential,omitempty"`
+	MultiArch   string      `json:"multi_arch,omitempty"`
+	Impact      string      `json:"impact,omitempty"`
+	Depends     []string    `json:"depends"`
+	OptDepends  []OptDepend `json:"optdepends,omitempty"`
+	Provides    []string    `json:"provides,omitempty"`
+	Conflicts   []string    `json:"conflicts"`
+	Replaces    []string    `json:"replaces,omitempty"`
+	Backup      []string    `json:"backup"`
+	Notices     []string    `json:"notices,omitempty"`
+	Triggers    []string    `json:"triggers"`
+	InstallSize int64       `json:"install_size"`
+}
+
+// V2Meta is the canonical .FLP/meta.json schema (meta_version = 2) used by v2 .flp
+// archives and fmpm-repo v2 by-hash indexes.
+type V2Meta struct {
+	MetaVersion int         `json:"meta_version"`
+	Name        string      `json:"name"`
+	Version     string      `json:"version"`
+	Release     int         `json:"release"`
+	Arch        string      `json:"arch"`
+	Description string      `json:"description,omitempty"`
+	Homepage    string      `json:"homepage,omitempty"`
+	Licenses    []string    `json:"licenses"`
+	Tags        []string    `json:"tags"`
+	Builder     string      `json:"builder,omitempty"`
+	BuildTime   int64       `json:"build_time"`
+	InstallSize int64       `json:"install_size"`
+	Essential   bool        `json:"essential"`
+	MultiArch   string      `json:"multi_arch"`
+	Impact      string      `json:"impact"`
+	Depends     []string    `json:"depends"`
+	OptDepends  []OptDepend `json:"optdepends,omitempty"`
+	Provides    []string    `json:"provides"`
+	Conflicts   []string    `json:"conflicts"`
+	Replaces    []string    `json:"replaces"`
+	Backup      []string    `json:"backup"`
+	Notices     []string    `json:"notices,omitempty"`
+}
+
+// ToMeta converts a v2 .FLP/meta.json struct into the unified internal Meta.
+func (v *V2Meta) ToMeta() Meta {
+	rel := v.Release
+	if rel <= 0 {
+		rel = 1
+	}
+	ma := v.MultiArch
+	if ma == "" {
+		ma = "none"
+	}
+	impact := v.Impact
+	if impact == "" {
+		impact = "none"
+	}
+	nonNil := func(s []string) []string {
+		if s == nil {
+			return []string{}
+		}
+		return s
+	}
+	licenses := nonNil(v.Licenses)
+	return Meta{
+		MetaVersion: 2,
+		Name:        v.Name,
+		Version:     v.Version,
+		Release:     rel,
+		Arch:        v.Arch,
+		Description: v.Description,
+		Homepage:    v.Homepage,
+		License:     strings.Join(licenses, ", "),
+		Licenses:    licenses,
+		Tags:        nonNil(v.Tags),
+		Builder:     v.Builder,
+		BuildTime:   v.BuildTime,
+		Essential:   v.Essential,
+		MultiArch:   ma,
+		Impact:      impact,
+		Depends:     nonNil(v.Depends),
+		OptDepends:  v.OptDepends,
+		Provides:    nonNil(v.Provides),
+		Conflicts:   nonNil(v.Conflicts),
+		Replaces:    nonNil(v.Replaces),
+		Backup:      nonNil(v.Backup),
+		Notices:     v.Notices,
+		Triggers:    []string{},
+		InstallSize: v.InstallSize,
+	}
 }
 
 // V1Meta is the on-disk package.json format used by v1 .flp archives and
@@ -106,11 +203,13 @@ type ManifestEntry struct {
 }
 
 type PackageInfo struct {
-	Meta         Meta
-	RawMeta      string
-	Files        []ManifestEntry
-	Hooks        map[string]string
-	PayloadEntry string // selected v1 data.tar.* member (highest-priority compression)
+	FormatVersion int // 1 for v1 (package.json + data.tar.*), 2 for v2 (.FLP/meta.json + direct rootfs)
+	Meta          Meta
+	RawMeta       string
+	Files         []ManifestEntry
+	Hooks         map[string]string
+	PostCommit    string
+	PayloadEntry  string // selected v1 data.tar.* member (highest-priority compression)
 }
 
 // NormalizeEntryName converts a tar member name into a clean relative path.
@@ -282,7 +381,13 @@ func HashFile(path string) (string, error) {
 // It scans the outer archive first to choose exactly one payload according to
 // V1DataTarSuffixes, then reads only that payload.
 func ReadPackageInfo(flpPath string) (*PackageInfo, error) {
-	info := &PackageInfo{}
+	if v2Info, isV2, err := tryReadV2PackageInfo(flpPath); err != nil {
+		return nil, err
+	} else if isV2 {
+		return v2Info, nil
+	}
+
+	info := &PackageInfo{FormatVersion: 1}
 	var v1Meta *V1Meta
 	var preventRaw string
 	bestPayloadRank := -1
@@ -800,4 +905,130 @@ func mustAtoi(parts []string, i int) int {
 	}
 	n, _ := strconv.Atoi(leadingDigits(parts[i]))
 	return n
+}
+
+// tryReadV2PackageInfo peeks at the leading archive entries for .FLP/meta.json.
+// If present, it reads .FLP/meta.json, .FLP/files.tsv, and optional .FLP/post_commit
+// without decompressing the full rootfs payload.
+func tryReadV2PackageInfo(flpPath string) (*PackageInfo, bool, error) {
+	f, err := os.Open(flpPath)
+	if err != nil {
+		return nil, false, err
+	}
+	defer f.Close()
+
+	dec, err := OpenDecompressor(f)
+	if err != nil {
+		return nil, false, err
+	}
+	defer dec.Close()
+
+	tr := tar.NewReader(dec)
+	info := &PackageInfo{
+		FormatVersion: 2,
+		Hooks:         make(map[string]string),
+	}
+	var v2Meta *V2Meta
+
+	for i := 0; i < 4; i++ {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, false, err
+		}
+		name := NormalizeEntryName(hdr.Name)
+		switch name {
+		case V2MetaEntryPath:
+			raw, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, false, err
+			}
+			var vm V2Meta
+			if err := json.Unmarshal(raw, &vm); err != nil {
+				return nil, false, fmt.Errorf("parse %s: %w", V2MetaEntryPath, err)
+			}
+			v2Meta = &vm
+			info.RawMeta = string(raw)
+		case V2FilesEntryPath:
+			raw, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, false, err
+			}
+			info.Files = parseFilesTSV(string(raw))
+		case V2PostCommitEntryPath:
+			raw, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, false, err
+			}
+			info.PostCommit = string(raw)
+			if strings.TrimSpace(info.PostCommit) != "" {
+				info.Hooks["post_install"] = info.PostCommit
+			}
+		default:
+			if v2Meta != nil {
+				goto done
+			}
+			return nil, false, nil
+		}
+	}
+
+done:
+	if v2Meta == nil {
+		return nil, false, nil
+	}
+	info.Meta = v2Meta.ToMeta()
+	if info.Meta.InstallSize == 0 && len(info.Files) > 0 {
+		var total int64
+		for _, e := range info.Files {
+			if e.Type == "reg" {
+				total += e.Size
+			}
+		}
+		info.Meta.InstallSize = total
+	}
+	return info, true, nil
+}
+
+// IsV2ReservedEntry reports whether a normalized tar entry belongs to .FLP/.
+func IsV2ReservedEntry(name string) bool {
+	return name == ".FLP" || strings.HasPrefix(name, ".FLP/")
+}
+
+func parseFilesTSV(tsv string) []ManifestEntry {
+	var out []ManifestEntry
+	for _, line := range strings.Split(tsv, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		cols := strings.Split(line, "\t")
+		if len(cols) < 8 {
+			continue
+		}
+		mode, _ := strconv.ParseInt(cols[2], 8, 64)
+		uid, _ := strconv.Atoi(cols[3])
+		gid, _ := strconv.Atoi(cols[4])
+		size, _ := strconv.ParseInt(cols[5], 10, 64)
+		sha := cols[6]
+		if sha == "-" {
+			sha = ""
+		}
+		lnk := cols[7]
+		if lnk == "-" {
+			lnk = ""
+		}
+		out = append(out, ManifestEntry{
+			Path:       cols[0],
+			Type:       cols[1],
+			Mode:       mode,
+			UID:        uid,
+			GID:        gid,
+			Size:       size,
+			SHA256:     sha,
+			LinkTarget: lnk,
+		})
+	}
+	return out
 }

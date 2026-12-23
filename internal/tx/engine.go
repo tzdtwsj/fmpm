@@ -450,6 +450,9 @@ func (e *Engine) stageArchive(archivePath string, info *flp.PackageInfo, txID st
 	defer dec.Close()
 
 	tr := tar.NewReader(dec)
+	if info.FormatVersion == 2 {
+		return e.stageRootfsTar(tr, info, txID, oldFiles, backupSet)
+	}
 	target := info.PayloadEntry
 	for {
 		hdr, err := tr.Next()
@@ -510,7 +513,7 @@ func (e *Engine) stageRootfsTar(tr *tar.Reader, info *flp.PackageInfo, txID stri
 			return nil, nil, err
 		}
 		name := flp.NormalizeEntryName(hdr.Name)
-		if name == "" || name == "." {
+		if name == "" || name == "." || (info.FormatVersion == 2 && flp.IsV2ReservedEntry(name)) {
 			continue
 		}
 
